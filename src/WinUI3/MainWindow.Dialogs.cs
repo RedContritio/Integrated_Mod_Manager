@@ -17,7 +17,7 @@ public sealed partial class MainWindow
         int selectedIndex = 0)
     {
         List<string> navigationImages = imageUrls?
-            .Where(url => Uri.TryCreate(url, UriKind.Absolute, out _))
+            .Where(IsNavigableImageSource)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList() ?? [];
         if (source is null && navigationImages.Count == 0)
@@ -149,7 +149,7 @@ public sealed partial class MainWindow
             int requestVersion = ++loadVersion;
             image.Source = null;
             loadingText.Visibility = Visibility.Visible;
-            BitmapImage? cachedImage = await _services.Images.LoadOnlineBitmapAsync(navigationImages[currentIndex]);
+            BitmapImage? cachedImage = await LoadImageViewerBitmapAsync(navigationImages[currentIndex]);
             if (requestVersion != loadVersion)
             {
                 return;
@@ -194,6 +194,37 @@ public sealed partial class MainWindow
         overlay.Loaded += (_, _) => overlay.Focus(FocusState.Programmatic);
         await DisplayImageAsync(currentIndex);
         await completion.Task;
+    }
+
+    private static bool IsWebImageUrl(string? value)
+        => !string.IsNullOrWhiteSpace(value)
+            && Uri.TryCreate(value, UriKind.Absolute, out Uri? uri)
+            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
+
+    private static bool IsNavigableImageSource(string? value)
+        => IsWebImageUrl(value) || (!string.IsNullOrWhiteSpace(value) && File.Exists(value));
+
+    private async Task<BitmapImage?> LoadImageViewerBitmapAsync(string sourcePathOrUrl)
+    {
+        if (IsWebImageUrl(sourcePathOrUrl))
+        {
+            return await _services.Images.LoadOnlineBitmapAsync(sourcePathOrUrl);
+        }
+
+        if (!File.Exists(sourcePathOrUrl))
+        {
+            return null;
+        }
+
+        try
+        {
+            return await ImageService.LoadLocalBitmapAsync(sourcePathOrUrl);
+        }
+        catch (Exception ex)
+        {
+            LogApplicationIssue("Local image viewer load", ex);
+            return null;
+        }
     }
 
     private Button CreateImageViewerNavigationButton(string glyph, string tooltip)

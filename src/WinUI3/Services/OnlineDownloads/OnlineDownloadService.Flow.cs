@@ -448,6 +448,51 @@ internal sealed partial class OnlineDownloadService
         return null;
     }
 
+    internal async Task<string?> FetchAndSaveLocalModPreviewAsync(
+        string modFolder,
+        int itemId,
+        string? fallbackPreviewUrl = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (itemId <= 0 || string.IsNullOrWhiteSpace(modFolder) || !Directory.Exists(modFolder))
+        {
+            return null;
+        }
+
+        var mod = new OnlineModCard
+        {
+            ItemId = itemId,
+            PreviewUrl = fallbackPreviewUrl,
+            ProfileUrl = $"https://gamebanana.com/mods/{itemId}"
+        };
+        OnlineModDetails? details = null;
+        try
+        {
+            details = await GetOnlineModDetailsAsync(mod, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            if (string.IsNullOrWhiteSpace(fallbackPreviewUrl))
+            {
+                throw;
+            }
+
+            _host.LogApplicationIssue("Fetch local Mod preview details", ex);
+        }
+
+        string? savedUrl = await SaveOnlinePreviewImageAsync(modFolder, mod, details, cancellationToken);
+        if (!string.IsNullOrWhiteSpace(savedUrl)
+            && _services.Tracking.Origins.TryGetValue(modFolder, out TrackedModOrigin? origin))
+        {
+            origin.PreviewUrl = savedUrl;
+        }
+
+        return savedUrl;
+    }
+
+    private const int MaxSavedOnlinePreviews = 8;
+    private const int PreviewDownloadConcurrency = 3;
+
     internal async Task<string?> SaveOnlinePreviewImageAsync(
         string modFolder,
         OnlineModCard mod,
@@ -455,90 +500,144 @@ internal sealed partial class OnlineDownloadService
         CancellationToken cancellationToken = default)
     {
         string? temporaryPath = null;
+        string? firstSavedUrl = null;
         try
         {
-            List<string> existingFiles = Directory.GetFiles(modFolder).ToList();
-            if (!string.IsNullOrWhiteSpace(_host.FindPreviewImage(existingFiles)))
+            string? existingPreview = await Task.Run(
+                () => ModPreviewImagePolicy.FindExistingPreview(modFolder, _host.ImageExtensions),
+                cancellationToken);
+            if (!string.IsNullOrWhiteSpace(existingPreview))
             {
                 return null;
             }
 
-            List<(string Url, bool IsFallbackThumbnail)> candidateUrls = (details?.ImageUrls ?? [])
-                .Where(url => !string.IsNullOrWhiteSpace(url)
-                    && !string.Equals(url, mod.PreviewUrl, StringComparison.OrdinalIgnoreCase))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .Take(5)
-                .Select(url => (url, false))
-                .ToList();
-            if (!string.IsNullOrWhiteSpace(mod.PreviewUrl)
-                && !candidateUrls.Any(candidate => string.Equals(
-                    candidate.Url,
-                    mod.PreviewUrl,
-                    StringComparison.OrdinalIgnoreCase)))
+            var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var candidateUrls = new List<string>();
+            var fallbackUrls = new List<string>();
+            var seenFallbackUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string url in details?.ImageUrls ?? [])
             {
-                candidateUrls.Add((mod.PreviewUrl, true));
+                if (string.IsNullOrWhiteSpace(url))
+                {
+                    continue;
+                }
+
+                if (OnlinePreviewSelectionPolicy.IsSmallThumbnailUrl(url))
+                {
+                    if (fallbackUrls.Count < MaxSavedOnlinePreviews && seenFallbackUrls.Add(url))
+                    {
+                        fallbackUrls.Add(url);
+                    }
+
+                    continue;
+                }
+
+                string canonicalKey = OnlinePreviewSelectionPolicy.GetCanonicalGameBananaAssetKey(url);
+                if (!seenKeys.Add(canonicalKey))
+                {
+                    continue;
+                }
+
+                candidateUrls.Add(url);
+                if (candidateUrls.Count >= MaxSavedOnlinePreviews)
+                {
+                    break;
+                }
             }
 
-            if (candidateUrls.Count == 0)
+            if (!string.IsNullOrWhiteSpace(mod.PreviewUrl) && seenFallbackUrls.Add(mod.PreviewUrl))
+            {
+                fallbackUrls.Add(mod.PreviewUrl);
+            }
+
+            if (candidateUrls.Count == 0 && fallbackUrls.Count == 0)
             {
                 return null;
             }
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(30));
-            var downloadedImages = new List<(OnlinePreviewCandidate Candidate, byte[] Bytes)>();
-            for (int index = 0; index < candidateUrls.Count; index++)
+            timeout.CancelAfter(TimeSpan.FromSeconds(45));
+            using var gate = new SemaphoreSlim(PreviewDownloadConcurrency, PreviewDownloadConcurrency);
+            Task<(OnlinePreviewCandidate Candidate, byte[] Bytes)?>[] downloadTasks = candidateUrls
+                .Select((url, index) => DownloadPreviewCandidateAsync(url, isFallbackThumbnail: false, index, gate, timeout.Token))
+                .ToArray();
+            (OnlinePreviewCandidate Candidate, byte[] Bytes)?[] downloadResults = await Task.WhenAll(downloadTasks);
+            List<(OnlinePreviewCandidate Candidate, byte[] Bytes)> downloadedImages = downloadResults
+                .Where(item => item is not null)
+                .Select(item => item!.Value)
+                .ToList();
+
+            IReadOnlyList<OnlinePreviewCandidate> selectedCandidates = OnlinePreviewSelectionPolicy.SelectOrderedForSave(
+                downloadedImages.Select(item => item.Candidate),
+                MaxSavedOnlinePreviews);
+
+            // Keep small screenshots and the listing thumbnail available whenever primary showcase images
+            // fail to download or decode, even if a failed image shared the same canonical asset key.
+            if (selectedCandidates.Count == 0 && fallbackUrls.Count > 0)
             {
-                (string imageUrl, bool isFallbackThumbnail) = candidateUrls[index];
-                if (!Uri.TryCreate(imageUrl, UriKind.Absolute, out Uri? imageUri)
-                    || (imageUri.Scheme != Uri.UriSchemeHttps && imageUri.Scheme != Uri.UriSchemeHttp))
+                Task<(OnlinePreviewCandidate Candidate, byte[] Bytes)?>[] fallbackTasks = fallbackUrls
+                    .Select((url, index) => DownloadPreviewCandidateAsync(
+                        url,
+                        isFallbackThumbnail: true,
+                        candidateUrls.Count + index,
+                        gate,
+                        timeout.Token))
+                    .ToArray();
+                (OnlinePreviewCandidate Candidate, byte[] Bytes)?[] fallbackResults = await Task.WhenAll(fallbackTasks);
+                foreach ((OnlinePreviewCandidate Candidate, byte[] Bytes)? fallbackItem in fallbackResults)
                 {
-                    continue;
+                    if (fallbackItem is not null)
+                    {
+                        downloadedImages.Add(fallbackItem.Value);
+                    }
                 }
 
-                byte[]? imageBytes = await GetOnlinePreviewCandidateBytesAsync(
-                    imageUrl,
-                    imageUri,
-                    timeout.Token);
-                if (imageBytes is null || imageBytes.Length == 0 || imageBytes.Length > ImageService.MaxImageBytes)
-                {
-                    continue;
-                }
-
-                (int width, int height) = await TryReadOnlineImageDimensionsAsync(imageBytes);
-                if (width <= 0 || height <= 0)
-                {
-                    continue;
-                }
-
-                downloadedImages.Add((new OnlinePreviewCandidate
-                {
-                    Url = imageUrl,
-                    PixelWidth = width,
-                    PixelHeight = height,
-                    FileSizeBytes = imageBytes.LongLength,
-                    IsFallbackThumbnail = isFallbackThumbnail,
-                    SourceOrder = index
-                }, imageBytes));
+                selectedCandidates = OnlinePreviewSelectionPolicy.SelectOrderedForSave(
+                    downloadedImages.Select(item => item.Candidate),
+                    MaxSavedOnlinePreviews);
             }
 
-            OnlinePreviewCandidate? selected = OnlinePreviewSelectionPolicy.SelectBest(
-                downloadedImages.Select(item => item.Candidate));
-            if (selected is null)
+            if (selectedCandidates.Count == 0)
             {
                 return null;
             }
 
-            byte[] selectedBytes = downloadedImages.First(item => ReferenceEquals(item.Candidate, selected)).Bytes;
-            Uri selectedUri = new(selected.Url);
-            string extension = GetOnlinePreviewImageExtension(selectedUri, selectedBytes);
-            string previewPath = Path.Combine(modFolder, "preview" + extension);
-            temporaryPath = previewPath + ".download";
-            await File.WriteAllBytesAsync(temporaryPath, selectedBytes, timeout.Token);
-            cancellationToken.ThrowIfCancellationRequested();
-            File.Move(temporaryPath, previewPath, true);
-            temporaryPath = null;
-            return selected.Url;
+            string? concurrentPreview = await Task.Run(
+                () => ModPreviewImagePolicy.FindExistingPreview(modFolder, _host.ImageExtensions),
+                cancellationToken);
+            if (!string.IsNullOrWhiteSpace(concurrentPreview))
+            {
+                return null;
+            }
+
+            var savedHashes = new HashSet<string>(StringComparer.Ordinal);
+            int slotIndex = 1;
+            foreach (OnlinePreviewCandidate selected in selectedCandidates)
+            {
+                byte[] selectedBytes = downloadedImages.First(item => ReferenceEquals(item.Candidate, selected)).Bytes;
+                string payloadHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(selectedBytes));
+                if (!savedHashes.Add(payloadHash))
+                {
+                    continue;
+                }
+
+                Uri selectedUri = new(selected.Url);
+                string extension = GetOnlinePreviewImageExtension(selectedUri, selectedBytes);
+                string previewPath = ModPreviewImagePolicy.ChoosePreviewFilePath(modFolder, extension, slotIndex);
+                temporaryPath = Path.Combine(modFolder, $".imm-preview-{Guid.NewGuid():N}.tmp");
+                await using (var stream = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+                {
+                    await stream.WriteAsync(selectedBytes, timeout.Token);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                File.Move(temporaryPath, previewPath, false);
+                temporaryPath = null;
+                firstSavedUrl ??= selected.Url;
+                slotIndex++;
+            }
+
+            return firstSavedUrl;
         }
         catch (Exception ex)
         {
@@ -556,7 +655,63 @@ internal sealed partial class OnlineDownloadService
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            return firstSavedUrl;
+        }
+    }
+
+    private async Task<(OnlinePreviewCandidate Candidate, byte[] Bytes)?> DownloadPreviewCandidateAsync(
+        string imageUrl,
+        bool isFallbackThumbnail,
+        int sourceOrder,
+        SemaphoreSlim gate,
+        CancellationToken cancellationToken)
+    {
+        if (!Uri.TryCreate(imageUrl, UriKind.Absolute, out Uri? imageUri)
+            || (imageUri.Scheme != Uri.UriSchemeHttps && imageUri.Scheme != Uri.UriSchemeHttp))
+        {
             return null;
+        }
+
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            byte[]? imageBytes = await GetOnlinePreviewCandidateBytesAsync(
+                imageUrl,
+                imageUri,
+                cancellationToken);
+            if (imageBytes is null || imageBytes.Length == 0 || imageBytes.Length > ImageService.MaxImageBytes)
+            {
+                return null;
+            }
+
+            (int width, int height) = await TryReadOnlineImageDimensionsAsync(imageBytes);
+            if (width <= 0 || height <= 0)
+            {
+                return null;
+            }
+
+            return (new OnlinePreviewCandidate
+            {
+                Url = imageUrl,
+                PixelWidth = width,
+                PixelHeight = height,
+                FileSizeBytes = imageBytes.LongLength,
+                IsFallbackThumbnail = isFallbackThumbnail,
+                SourceOrder = sourceOrder
+            }, imageBytes);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _host.LogApplicationIssue("Preview candidate download", ex);
+            return null;
+        }
+        finally
+        {
+            gate.Release();
         }
     }
 
